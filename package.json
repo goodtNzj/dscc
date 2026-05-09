@@ -1,0 +1,35 @@
+{
+  "name": "dscc",
+  "version": "0.1.0",
+  "description": "DeepSeek Code Companion - Claude Code-style TUI agent",
+  "type": "module",
+  "bin": {
+    "dscc": "./build/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "packageManager": "pnpm@10.33.3",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.95.1",
+    "chalk": "^5.6.2",
+    "ink": "^7.0.2",
+    "openai": "^6.37.0",
+    "react": "^19.2.6"
+  },
+  "devDependencies": {
+    "@types/node": "^25.6.2",
+    "@types/react": "^19.2.14",
+    "tsx": "^4.21.0",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.5"
+  }
+}

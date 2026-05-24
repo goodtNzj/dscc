@@ -28,17 +28,34 @@ export class AnthropicProvider implements Provider {
     max_tokens?: number | null;
     signal?: AbortSignal;
   }): AsyncGenerator<ProviderStreamEvent> {
+    // ── Cache-control placement (DeepSeek Anthropic-compatible endpoint) ────────
+    // Three explicit breakpoints maximise prefix-cache hits:
+    //   1. System prompt  — always the same text, so it lands in cache on the
+    //      very first turn and every subsequent turn hits it for free.
+    //   2. Last tool      — tool list is fixed for the session; caching after
+    //      the final tool covers the entire tool prefix.
+    //   3. History anchor — the last “stable” message (messages[-2], just before
+    //      the current user turn) creates a growing cache unit: each new turn
+    //      extends the cached prefix by one assistant + one user block.
+    const systemBlocks: Anthropic.TextBlockParam[] = params.system
+      ? [{ type: "text", text: params.system, cache_control: { type: "ephemeral" } }]
+      : [];
+
+    const tools = params.tools?.map((t, i, arr) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.input_schema as Anthropic.Tool.InputSchema,
+      // Mark the last tool so [system + all tools] forms one cached prefix unit.
+      ...(i === arr.length - 1 ? { cache_control: { type: "ephemeral" as const } } : {}),
+    }));
+
     const stream = this.client.messages.stream(
       {
         model: this.model,
         max_tokens: params.max_tokens ?? 16384,
-        system: params.system ?? "",
-        messages: params.messages,
-        tools: params.tools?.map((t) => ({
-          name: t.name,
-          description: t.description,
-          input_schema: t.input_schema as Anthropic.Tool.InputSchema,
-        })),
+        system: systemBlocks,
+        messages: markHistoryBoundary(params.messages),
+        tools,
         ...(params.thinking
           ? { thinking: { type: "enabled" as const, budget_tokens: 10000 } }
           : {}),
@@ -110,4 +127,59 @@ function extractAnthropicUsage(u?: { input_tokens?: number | null; output_tokens
     cache_read_input_tokens: u?.cache_read_input_tokens ?? 0,
     cache_creation_input_tokens: u?.cache_creation_input_tokens ?? 0,
   };
+}
+
+// ── Cache-boundary injection ───────────────────────────────────────────────────────────
+//
+// Adds cache_control: { type: "ephemeral" } to the last content block of
+// messages[length-2] (the message just before the current user turn).  This
+// tells the Anthropic-compatible endpoint to persist a cache prefix unit
+// ending at that block, so the next request hits the cache for everything
+// up to and including the most-recent stable history entry.
+//
+// The function is a pure transform — it never mutates the caller’s array.
+function markHistoryBoundary(messages: Anthropic.MessageParam[]): Anthropic.MessageParam[] {
+  // Need at least 2 messages; with fewer there is no stable-history boundary.
+  if (messages.length < 2) return messages;
+
+  const result = [...messages];
+  const idx = messages.length - 2;
+  result[idx] = withCacheControlOnLastBlock(messages[idx]!);
+  return result;
+}
+
+function withCacheControlOnLastBlock(msg: Anthropic.MessageParam): Anthropic.MessageParam {
+  const content = msg.content;
+
+  // Plain string → wrap in a TextBlockParam so we can attach cache_control.
+  if (typeof content === "string") {
+    return {
+      ...msg,
+      content: [{ type: "text" as const, text: content, cache_control: { type: "ephemeral" as const } }],
+    };
+  }
+
+  if (!Array.isArray(content) || content.length === 0) return msg;
+
+  const newContent = [...content];
+
+  // Walk backwards to find the last block that accepts cache_control.
+  // Anthropic’s spec allows it on text, tool_result, and tool_use blocks;
+  // thinking / redacted_thinking blocks do not support it.
+  for (let i = newContent.length - 1; i >= 0; i--) {
+    const block = newContent[i]!;
+    if (block.type === "text") {
+      newContent[i] = { ...block, cache_control: { type: "ephemeral" as const } };
+      return { ...msg, content: newContent };
+    } else if (block.type === "tool_result") {
+      newContent[i] = { ...block, cache_control: { type: "ephemeral" as const } };
+      return { ...msg, content: newContent };
+    } else if (block.type === "tool_use") {
+      newContent[i] = { ...block, cache_control: { type: "ephemeral" as const } };
+      return { ...msg, content: newContent };
+    }
+    // Skip thinking / redacted_thinking — no cache_control support.
+  }
+
+  return msg;
 }

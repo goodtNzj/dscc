@@ -97,13 +97,31 @@ async function handleSlashCommand(
     case "/help": {
       return {
         type: "handled",
-        notice: "Commands: /model <name>, /effort <high|max>, /think [on|off], /save [title], /sessions, /load <id>, /delete <id>, /config, /reset, /help",
+        notice: "Commands: /model <name>, /effort <high|max>, /think [on|off], /compact, /save [title], /sessions, /load <id>, /delete <id>, /config, /reset, /help",
       };
     }
     case "/reset": {
       agent.reset();
       setEntries([]);
       return { type: "handled", notice: "Conversation reset." };
+    }
+    case "/compact": {
+      const messages = agent.getMessages();
+      if (messages.length < 6) {
+        return { type: "handled", notice: "Not enough history to compact (need at least 6 messages)." };
+      }
+      try {
+        const stats = await agent.compact();
+        if (stats.turnsSummarized === 0) {
+          return { type: "handled", notice: "Nothing to compact — too few turns outside the anchor window." };
+        }
+        return {
+          type: "handled",
+          notice: `Compacted: ${stats.turnsSummarized} turns summarized | ${stats.messagesBefore} → ${stats.messagesAfter} messages. Cache anchor preserved.`,
+        };
+      } catch (err) {
+        return { type: "handled", notice: `Compact failed: ${(err as Error).message}` };
+      }
     }
     default:
       return { type: "pass" };

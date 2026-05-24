@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
+import { buildMemoryPromptSync } from "./memory/index.js";
 
 export type ApiFormat = "anthropic" | "openai";
 
@@ -122,6 +123,12 @@ export async function promptConfig(): Promise<DsccConfigFile> {
 // ---- Build full config ----
 
 export function buildConfig(file: DsccConfigFile): DsccConfig {
+  // Build system prompt with memory section appended
+  const memoryPrompt = buildMemoryPromptSync();
+  const systemPrompt = memoryPrompt
+    ? `${DEFAULT_SYSTEM_PROMPT}\n\n${memoryPrompt}`
+    : DEFAULT_SYSTEM_PROMPT;
+
   return {
     apiKey: process.env.DEEPSEEK_API_KEY ?? file.apiKey,
     baseUrl: process.env.DEEPSEEK_BASE_URL ?? file.baseUrl,
@@ -131,6 +138,6 @@ export function buildConfig(file: DsccConfigFile): DsccConfig {
     thinkingEnabled: true,
     maxTokens: null,
     contextWindowTokens: 128_000,
-    systemPrompt: DEFAULT_SYSTEM_PROMPT,
+    systemPrompt,
   };
 }

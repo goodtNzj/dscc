@@ -2,8 +2,9 @@ import type Anthropic from "@anthropic-ai/sdk";
 import type { AgentEvent, UsageInfo, ProviderStreamEvent, ContentBlock, Provider } from "./provider/types.js";
 import type { ToolRegistry } from "./tools/registry.js";
 import type { DsccConfig } from "./config.js";
-import { needsCompression, compressHistory, estimateTokenCount } from "./compress.js";
+import { needsCompression, compressHistory, estimateTokenCount, capToolResults } from "./compress.js";
 import { saveSession, saveLastSessionId } from "./session.js";
+import { extractMemories, resetExtractionState } from "./memory/extract.js";
 
 const MAX_ITERATIONS = 50;
 
@@ -130,6 +131,7 @@ export class Agent {
         if (toolUseBlocks.length === 0 || stopReason !== "tool_use") {
           this.onEvent({ type: "agent_complete" });
           await this.autoSave();
+          this.fireBackgroundExtraction();
           return;
         }
 
@@ -148,12 +150,18 @@ export class Agent {
           toolResults.push({ type: "tool_result", tool_use_id: toolUse.id, content: result.content });
         }
 
-        this.messages.push({ role: "user", content: toolResults });
+        // Cap oversized tool results before storing them in the append-only log.
+        // This mirrors Reasonix's TURN_END_RESULT_CAP: the model already saw the
+        // full output during this turn; subsequent turns only need a compact form.
+        const toolResultMsg: Anthropic.MessageParam = { role: "user", content: toolResults };
+        const [capped] = capToolResults([toolResultMsg]);
+        this.messages.push(capped!);
         this.consecutiveToolRounds++;
       }
 
       this.onEvent({ type: "agent_complete" });
       await this.autoSave();
+      this.fireBackgroundExtraction();
     } catch (err) {
       this.onEvent({ type: "error", error: err as Error });
     }
@@ -169,6 +177,7 @@ export class Agent {
     this._lastUsage = null;
     this._totalUsage = { prompt: 0, completion: 0, cacheHit: 0, cacheMiss: 0 };
     this.consecutiveToolRounds = 0;
+    resetExtractionState();
   }
 
   getLastUsage(): UsageInfo | null {
@@ -250,6 +259,53 @@ export class Agent {
     } catch {
       // Auto-save failure is non-fatal
     }
+  }
+
+  // ---- Background memory extraction ----
+  // Fire-and-forget after each completed turn.
+  // CACHE-SAFETY: extractMemories() only writes to disk — it never modifies
+  // this.config.systemPrompt or this.messages, so the prefix cache stays intact.
+
+  private fireBackgroundExtraction(): void {
+    // Intentionally not awaited — runs in background
+    extractMemories(this.provider, [...this.messages]).catch(() => {
+      // Extraction failure is non-fatal and silent
+    });
+  }
+
+  // ---- Manual /compact ----
+  // More aggressive than auto-compress: keeps only 2 recent turns (vs 4).
+  // CACHE-SAFETY: The anchor turns (first 2 user turns) are always preserved,
+  // so the immutable prefix that DeepSeek has already cached remains intact.
+
+  async compact(): Promise<{ turnsSummarized: number; messagesBefore: number; messagesAfter: number }> {
+    const before = this.messages.length;
+
+    if (before < 6) {
+      // Not enough history to compact
+      return { turnsSummarized: 0, messagesBefore: before, messagesAfter: before };
+    }
+
+    this.onEvent({ type: "compression_start" });
+
+    const result = await compressHistory(
+      this.provider,
+      this.messages,
+      undefined, // no abort signal for manual compact
+      { keepRecentTurns: 2 },
+    );
+
+    if (result.turnsSummarized > 0) {
+      this.messages = result.messages;
+      this._lastUsage = null; // force re-estimate on next turn
+      this.onEvent({ type: "compression_complete", turnsSummarized: result.turnsSummarized });
+    }
+
+    return {
+      turnsSummarized: result.turnsSummarized,
+      messagesBefore: before,
+      messagesAfter: result.messages.length,
+    };
   }
 
   getSessionId(): string | null {

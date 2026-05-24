@@ -8,13 +8,22 @@ export interface OpenAIProviderOptions {
   model: string;
 }
 
-// ---- Deterministic translation: Anthropic messages → OpenAI messages ----
-// Same internal state always produces the same wire request.
+// ── Deterministic translation: Anthropic messages → OpenAI messages ──────────
+// DeepSeek's prefix cache is keyed on the exact byte sequence of each request.
+// To keep the cache hit rate high across turns we follow the three-region model
+// from Reasonix / CodeWhale:
+//
+//   IMMUTABLE PREFIX  system message + tool list  (fixed for the whole session)
+//   APPEND-ONLY LOG   conversation turns           (grow monotonically, no edits)
+//   VOLATILE SCRATCH  reasoning_content / thinking (stripped — never sent back)
+//
 // Rules for cache preservation:
-//   1. System prompt → first system message (stable prefix)
-//   2. Messages append-only, order preserved
-//   3. Tool definitions in fixed order
-//   4. Translation is a pure function of input
+//   1. System prompt  → first message, always identical text.
+//   2. Messages       → append-only; translation is a pure function of input.
+//   3. Tool list      → fixed order, same shape every request.
+//   4. Thinking       → DROPPED from outgoing messages (volatile scratch).
+//      Sending back reasoning_content would make every assistant block unique
+//      and destroy the stable prefix that earlier turns built up in the cache.
 
 type UserMsg = { role: "user"; content: string | Anthropic.ContentBlockParam[] };
 type AssistantMsg = { role: "assistant"; content: string | Anthropic.ContentBlockParam[] };

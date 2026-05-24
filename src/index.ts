@@ -11,6 +11,8 @@ import { ToolRegistry } from "./tools/registry.js";
 import { registerShellTool } from "./tools/shell.js";
 import { registerFileTools } from "./tools/files.js";
 import { registerGitTool } from "./tools/git.js";
+import { registerMemoryTools } from "./tools/memory.js";
+import { ensureMemoryDir } from "./memory/index.js";
 import { Agent } from "./agent.js";
 import { App } from "./tui/app.js";
 
@@ -46,6 +48,10 @@ async function main() {
   registerShellTool(registry);
   registerFileTools(registry);
   registerGitTool(registry);
+  registerMemoryTools(registry);
+
+  // Ensure memory directory exists
+  await ensureMemoryDir();
 
   const agent = new Agent(provider, registry, config, () => {});
   const { unmount } = render(React.createElement(App, { agent, config }));

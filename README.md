@@ -1,4 +1,4 @@
-# dscc — DeepSeek Code Companion
+# dscc — DeepSeek Code Companion（学习agent使用）
 
 A terminal-native AI coding agent, built with React + Ink. Supports DeepSeek models via Anthropic or OpenAI API format.
 

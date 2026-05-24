@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { buildMemoryPromptSync } from "./memory/index.js";
+import type { SubAgentConfig } from "./tools/subagent/index.js";
 
 export type ApiFormat = "anthropic" | "openai";
 
@@ -17,6 +18,8 @@ export interface DsccConfig {
   maxTokens: number | null;
   contextWindowTokens: number;
   systemPrompt: string;
+  /** Sub-agent system configuration (all fields optional, defaults apply). */
+  subAgent?: SubAgentConfig;
 }
 
 export interface DsccConfigFile {
@@ -25,6 +28,8 @@ export interface DsccConfigFile {
   apiFormat: ApiFormat;
   model: string;
   reasoningEffort: "high" | "max";
+  /** Sub-agent configuration overrides. */
+  subAgent?: SubAgentConfig;
 }
 
 const CONFIG_DIR = join(homedir(), ".dscc");
@@ -38,7 +43,16 @@ Guidelines:
 - For file edits, prefer small targeted changes over full rewrites.
 - Always read a file before editing it.
 - Confirm before running potentially destructive commands (rm, force push, etc).
-- Report what you did and why, briefly.`;
+- Report what you did and why, briefly.
+
+Sub-Agent Strategy:
+- You can spawn sub-agents with agent_open for parallel background work.
+- Prefer "explore" sub-agents for codebase investigation (read-only, cheap, fast).
+- Use "implementer" for landing a well-specified change in parallel.
+- Use "verifier" to run tests while you continue other work.
+- Open 2-3 explorers in parallel for independent code regions.
+- Use agent_eval to retrieve results. If still running, try again later.
+- Do NOT use fork_context unless the sub-agent needs your conversation history.`;
 
 // ---- Config file I/O ----
 
@@ -139,5 +153,6 @@ export function buildConfig(file: DsccConfigFile): DsccConfig {
     maxTokens: null,
     contextWindowTokens: 128_000,
     systemPrompt,
+    subAgent: file.subAgent,
   };
 }

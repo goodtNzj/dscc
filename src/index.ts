@@ -12,6 +12,7 @@ import { registerShellTool } from "./tools/shell.js";
 import { registerFileTools } from "./tools/files.js";
 import { registerGitTool } from "./tools/git.js";
 import { registerMemoryTools } from "./tools/memory.js";
+import { SubAgentManager, registerSubAgentTools } from "./tools/subagent/index.js";
 import { ensureMemoryDir } from "./memory/index.js";
 import { Agent } from "./agent.js";
 import { App } from "./tui/app.js";
@@ -50,11 +51,18 @@ async function main() {
   registerGitTool(registry);
   registerMemoryTools(registry);
 
+  // Sub-agent system
+  const subAgentManager = new SubAgentManager(config.subAgent);
+
   // Ensure memory directory exists
   await ensureMemoryDir();
 
   const agent = new Agent(provider, registry, config, () => {});
-  const { unmount } = render(React.createElement(App, { agent, config }));
+
+  // Register sub-agent tools (needs agent reference for getMessages)
+  registerSubAgentTools(registry, subAgentManager, provider, () => agent.getMessages());
+
+  const { unmount } = render(React.createElement(App, { agent, config, subAgentManager, provider, registry }));
 
   process.on("SIGINT", () => {
     agent.abort();

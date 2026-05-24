@@ -2,8 +2,11 @@ import React, { useState, useCallback, useRef, useEffect } from "react";
 import { render, Box, Text, useInput, useApp } from "ink";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { AgentEvent } from "../provider/types.js";
+import type { Provider } from "../provider/types.js";
 import type { Agent } from "../agent.js";
 import type { DsccConfig } from "../config.js";
+import type { SubAgentManager } from "../tools/subagent/index.js";
+import type { ToolRegistry } from "../tools/registry.js";
 import type { ToolCallInfo, ConversationEntry } from "./message.js";
 import { StatusBar } from "./status-bar.js";
 import { MessageList } from "./message-list.js";
@@ -12,7 +15,20 @@ import { saveSession, listSessions, loadSession, deleteSession, saveLastSessionI
 interface AppProps {
   agent: Agent;
   config: DsccConfig;
+  subAgentManager?: SubAgentManager;
+  provider?: Provider;
+  registry?: ToolRegistry;
 }
+
+// ---- Spawn wizard state machine ----
+
+interface SpawnWizardState {
+  step: "task" | "system_prompt" | "tools";
+  task?: string;
+  systemPrompt?: string;
+}
+
+const AVAILABLE_TOOLS = ["shell", "read_file", "write_file", "edit_file", "git"];
 
 // ---- Async slash command handling ----
 
@@ -23,7 +39,8 @@ type SlashResult =
 async function handleSlashCommand(
   cmd: string,
   agent: Agent,
-  setEntries: React.Dispatch<React.SetStateAction<ConversationEntry[]>>
+  setEntries: React.Dispatch<React.SetStateAction<ConversationEntry[]>>,
+  subAgentManager?: SubAgentManager,
 ): Promise<SlashResult> {
   const parts = cmd.trim().split(/\s+/);
   const name = parts[0]!.toLowerCase();
@@ -97,7 +114,7 @@ async function handleSlashCommand(
     case "/help": {
       return {
         type: "handled",
-        notice: "Commands: /model <name>, /effort <high|max>, /think [on|off], /compact, /save [title], /sessions, /load <id>, /delete <id>, /config, /reset, /help",
+        notice: "Commands: /model <name>, /effort <high|max>, /think [on|off], /compact, /spawn, /agents, /save [title], /sessions, /load <id>, /delete <id>, /config, /reset, /help",
       };
     }
     case "/reset": {
@@ -122,6 +139,21 @@ async function handleSlashCommand(
       } catch (err) {
         return { type: "handled", notice: `Compact failed: ${(err as Error).message}` };
       }
+    }
+    case "/agents": {
+      if (!subAgentManager) {
+        return { type: "handled", notice: "Sub-agent system not available." };
+      }
+      const agents = subAgentManager.list();
+      if (agents.length === 0) {
+        return { type: "handled", notice: "No sub-agents spawned in this session." };
+      }
+      const lines = agents.map((a) => {
+        const elapsed = ((a.completedAt ?? Date.now()) - a.createdAt) / 1000;
+        const summary = a.result ? a.result.slice(0, 80).replace(/\n/g, " ") : "";
+        return `  [${a.id}] ${a.role} ${a.status} (${elapsed.toFixed(1)}s) ${summary}`;
+      });
+      return { type: "handled", notice: `Sub-agents (${agents.length}):\n${lines.join("\n")}` };
     }
     default:
       return { type: "pass" };
@@ -199,7 +231,7 @@ function rebuildEntries(messages: Anthropic.MessageParam[]): ConversationEntry[]
 
 // ---- App component ----
 
-export function App({ agent, config }: AppProps) {
+export function App({ agent, config, subAgentManager, provider, registry }: AppProps) {
   const { exit } = useApp();
   const [entries, setEntries] = useState<ConversationEntry[]>([]);
   const [inputText, setInputText] = useState("");
@@ -211,6 +243,7 @@ export function App({ agent, config }: AppProps) {
   const [reactiveEffort, setReactiveEffort] = useState(agent.getReasoningEffort());
   const currentAssistantRef = useRef<number>(-1);
   const initializedRef = useRef(false);
+  const [spawnWizard, setSpawnWizard] = useState<SpawnWizardState | null>(null);
 
   // Auto-load last session on startup
   useEffect(() => {
@@ -371,9 +404,118 @@ export function App({ agent, config }: AppProps) {
     const text = inputText.trim();
     setInputText("");
 
+    // ---- Spawn wizard mode ----
+    if (spawnWizard) {
+      if (text.toLowerCase() === "/cancel") {
+        setSpawnWizard(null);
+        setEntries((prev) => [
+          ...prev,
+          { id: Date.now(), type: "system", content: "Spawn wizard cancelled." },
+        ]);
+        return;
+      }
+
+      if (spawnWizard.step === "task") {
+        setEntries((prev) => [
+          ...prev,
+          { id: Date.now(), type: "user", content: text },
+          { id: Date.now() + 1, type: "system", content: "[Step 2/3] Enter system prompt for the sub-agent (or 'skip' for default):" },
+        ]);
+        setSpawnWizard({ ...spawnWizard, step: "system_prompt", task: text });
+        return;
+      }
+
+      if (spawnWizard.step === "system_prompt") {
+        const prompt = text.toLowerCase() === "skip" ? undefined : text;
+        setEntries((prev) => [
+          ...prev,
+          { id: Date.now(), type: "user", content: text },
+          { id: Date.now() + 1, type: "system", content: `[Step 3/3] Enter allowed tools (comma-separated) or 'all':\n  Available: ${AVAILABLE_TOOLS.join(", ")}` },
+        ]);
+        setSpawnWizard({ ...spawnWizard, step: "tools", systemPrompt: prompt });
+        return;
+      }
+
+      if (spawnWizard.step === "tools") {
+        const toolsInput = text.toLowerCase() === "all" ? undefined
+          : text.split(",").map((t) => t.trim()).filter(Boolean);
+
+        // Validate tools
+        if (toolsInput) {
+          const invalid = toolsInput.filter((t) => !AVAILABLE_TOOLS.includes(t));
+          if (invalid.length > 0) {
+            setEntries((prev) => [
+              ...prev,
+              { id: Date.now(), type: "user", content: text },
+              { id: Date.now() + 1, type: "system", content: `Invalid tools: ${invalid.join(", ")}. Available: ${AVAILABLE_TOOLS.join(", ")}\nTry again or type /cancel:` },
+            ]);
+            return;
+          }
+        }
+
+        // Spawn the custom sub-agent
+        if (!subAgentManager || !provider || !registry) {
+          setEntries((prev) => [
+            ...prev,
+            { id: Date.now(), type: "system", content: "Sub-agent system not available." },
+          ]);
+          setSpawnWizard(null);
+          return;
+        }
+
+        const result = subAgentManager.open(
+          "custom",
+          spawnWizard.task!,
+          provider,
+          registry,
+          undefined, // no parent messages
+          false,     // no fork_context
+          spawnWizard.systemPrompt,
+          toolsInput,
+        );
+
+        setSpawnWizard(null);
+
+        if (typeof result === "object" && "error" in result) {
+          setEntries((prev) => [
+            ...prev,
+            { id: Date.now(), type: "user", content: text },
+            { id: Date.now() + 1, type: "system", content: `Spawn failed: ${result.error}` },
+          ]);
+        } else {
+          const toolsDesc = toolsInput ? toolsInput.join(", ") : "all";
+          setEntries((prev) => [
+            ...prev,
+            { id: Date.now(), type: "user", content: text },
+            { id: Date.now() + 1, type: "system", content: `Custom sub-agent spawned [${result}]\n  Task: ${spawnWizard.task}\n  Prompt: ${spawnWizard.systemPrompt ? spawnWizard.systemPrompt.slice(0, 60) + "..." : "(default)"}\n  Tools: ${toolsDesc}\nUse /agents to check status.` },
+          ]);
+        }
+        return;
+      }
+    }
+
     // Slash commands
     if (text.startsWith("/")) {
-      const result = await handleSlashCommand(text, agent, setEntries);
+      // Handle /spawn as wizard initiator
+      if (text.toLowerCase() === "/spawn") {
+        if (!subAgentManager) {
+          setEntries((prev) => [
+            ...prev,
+            { id: Date.now(), type: "user", content: text },
+            { id: Date.now() + 1, type: "system", content: "Sub-agent system not available." },
+          ]);
+          return;
+        }
+        setSpawnWizard({ step: "task" });
+        setEntries((prev) => [
+          ...prev,
+          { id: Date.now(), type: "user", content: text },
+          { id: Date.now() + 1, type: "system", content: "--- Custom Sub-Agent Wizard ---\n[Step 1/3] Enter the task description for the sub-agent:\n(type /cancel at any step to abort)" },
+        ]);
+        return;
+      }
+
+      const result = await handleSlashCommand(text, agent, setEntries, subAgentManager);
       if (result.type === "pass") {
         setIsRunning(true);
         setEntries((prev) => [
@@ -399,7 +541,7 @@ export function App({ agent, config }: AppProps) {
       { id: Date.now(), type: "user", content: text },
     ]);
     agent.run(text);
-  }, [inputText, isRunning, agent]);
+  }, [inputText, isRunning, agent, spawnWizard, subAgentManager, provider, registry]);
 
   useInput((input, key) => {
     if (key.escape && isRunning) {
@@ -438,14 +580,22 @@ export function App({ agent, config }: AppProps) {
       {isRunning ? (
         <Box marginTop={1} paddingX={1}>
           <Text bold color="gray">
-            {">"}{" "}
+            {"> "}
           </Text>
           <Text dimColor>waiting for response...</Text>
+        </Box>
+      ) : spawnWizard ? (
+        <Box marginTop={1} paddingX={1}>
+          <Text bold color="yellow">
+            {"⚡ "}
+          </Text>
+          <Text>{inputText}</Text>
+          <Text color="yellow">▍</Text>
         </Box>
       ) : (
         <Box marginTop={1} paddingX={1}>
           <Text bold color="green">
-            {">"}{" "}
+            {"> "}
           </Text>
           <Text>{inputText}</Text>
           <Text color="green">▍</Text>

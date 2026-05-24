@@ -104,6 +104,53 @@ export class AnthropicProvider implements Provider {
   setModel(model: string): void { this.model = model; }
   getModel(): string { return this.model; }
 
+  /**
+   * Fork call: reuses the same [system + tools + messages] prefix as the main
+   * conversation so DeepSeek's prefix cache is shared.
+   *
+   * Cache pre-warm: markHistoryBoundary marks messages[-2] = last assistant turn,
+   * which is exactly the boundary the next main-agent turn will also mark.
+   * This pre-warms that cache unit one step ahead.
+   */
+  async forkCall(params: {
+    messages: Anthropic.MessageParam[];
+    system?: string;
+    tools?: ToolDefinition[];
+    maxTokens?: number;
+    signal?: AbortSignal;
+  }): Promise<string> {
+    // Same cache-control structure as stream() — identical token prefix
+    const systemBlocks: Anthropic.TextBlockParam[] = params.system
+      ? [{ type: "text", text: params.system, cache_control: { type: "ephemeral" } }]
+      : [];
+
+    const tools = params.tools?.map((t, i, arr) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.input_schema as Anthropic.Tool.InputSchema,
+      ...(i === arr.length - 1 ? { cache_control: { type: "ephemeral" as const } } : {}),
+    }));
+
+    const response = await this.client.messages.create(
+      {
+        model: this.model,
+        max_tokens: params.maxTokens ?? 2048,
+        system: systemBlocks,
+        // markHistoryBoundary stamps cache_control on messages[-2] =
+        // the last real assistant turn, pre-warming the boundary that the
+        // next main-agent turn will also mark.
+        messages: markHistoryBoundary(params.messages),
+        ...(tools && tools.length > 0 ? { tools } : {}),
+      },
+      { signal: params.signal }
+    );
+
+    // Extract text only — ignore tool_use blocks (extraction prompt says
+    // "do not call tools"; if the model disobeys we just get no extraction).
+    const textBlock = response.content.find((b) => b.type === "text");
+    return (textBlock as Anthropic.TextBlock)?.text ?? "";
+  }
+
   async summarize(prompt: string, signal?: AbortSignal): Promise<string> {
     const response = await this.client.messages.create(
       {

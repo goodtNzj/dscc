@@ -4,7 +4,9 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { buildMemoryPromptSync } from "./memory/index.js";
+import { PromptPin, REGION_BASE, REGION_MEMORY, REGION_SKILLS } from "./prompt-pin.js";
 import type { SubAgentConfig } from "./tools/subagent/index.js";
+import type { McpServerConfig } from "./mcp/index.js";
 
 export type ApiFormat = "anthropic" | "openai";
 
@@ -20,6 +22,8 @@ export interface DsccConfig {
   systemPrompt: string;
   /** Sub-agent system configuration (all fields optional, defaults apply). */
   subAgent?: SubAgentConfig;
+  /** MCP server configurations loaded at startup. */
+  mcpServers?: Record<string, McpServerConfig>;
 }
 
 export interface DsccConfigFile {
@@ -30,6 +34,8 @@ export interface DsccConfigFile {
   reasoningEffort: "high" | "max";
   /** Sub-agent configuration overrides. */
   subAgent?: SubAgentConfig;
+  /** MCP server configurations loaded at startup. */
+  mcpServers?: Record<string, McpServerConfig>;
 }
 
 const CONFIG_DIR = join(homedir(), ".dscc");
@@ -53,6 +59,9 @@ Sub-Agent Strategy:
 - Open 2-3 explorers in parallel for independent code regions.
 - Use agent_eval to retrieve results. If still running, try again later.
 - Do NOT use fork_context unless the sub-agent needs your conversation history.`;
+
+/** Expose the base prompt for external use (read-only). */
+export { DEFAULT_SYSTEM_PROMPT };
 
 // ---- Config file I/O ----
 
@@ -154,5 +163,30 @@ export function buildConfig(file: DsccConfigFile): DsccConfig {
     contextWindowTokens: 128_000,
     systemPrompt,
     subAgent: file.subAgent,
+    mcpServers: file.mcpServers,
   };
+}
+
+/**
+ * Build a PromptPin instance with all regions initialized.
+ * This is the structured, cache-aware prompt builder.
+ *
+ * Region order (top = longest prefix cache hit):
+ *   BASE → MEMORY → SKILLS
+ */
+export function buildPromptPin(skillsSection: string = ""): PromptPin {
+  const pin = new PromptPin();
+  pin.addRegion(REGION_BASE, DEFAULT_SYSTEM_PROMPT);
+  pin.addRegion(REGION_MEMORY, buildMemoryPromptSync() ?? "");
+  pin.addRegion(REGION_SKILLS, skillsSection);
+  return pin;
+}
+
+/**
+ * Append a skills metadata section to an existing system prompt.
+ * @deprecated Use PromptPin.setRegion(REGION_SKILLS, ...) + build() instead.
+ */
+export function appendSkillsToPrompt(basePrompt: string, skillsSection: string): string {
+  if (!skillsSection) return basePrompt;
+  return `${basePrompt}\n\n${skillsSection}`;
 }

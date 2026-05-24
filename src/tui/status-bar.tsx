@@ -10,6 +10,8 @@ interface StatusBarProps {
   promptTokens: number;
   contextLimit: number;
   cachePercent: number;
+  stabilityPct: number;
+  pinFingerprint: string;
   isRunning: boolean;
 }
 
@@ -26,10 +28,13 @@ export function StatusBar({
   promptTokens,
   contextLimit,
   cachePercent,
+  stabilityPct,
+  pinFingerprint,
   isRunning,
 }: StatusBarProps) {
   const effortColor = effort === "max" ? "red" : "yellow";
   const formatColor = apiFormat === "openai" ? "magenta" : "blue";
+  const stabilityColor = stabilityPct >= 95 ? "green" : stabilityPct >= 80 ? "yellow" : "red";
 
   return (
     <Box paddingX={1}>
@@ -54,6 +59,11 @@ export function StatusBar({
       </Text>
       <Text dimColor> │ </Text>
       <Text dimColor>cache: {cachePercent.toFixed(0)}%</Text>
+      <Text dimColor> │ </Text>
+      <Text color={stabilityColor}>pin: {stabilityPct.toFixed(0)}%</Text>
+      {pinFingerprint && (
+        <Text dimColor> [{pinFingerprint.slice(0, 8)}]</Text>
+      )}
     </Box>
   );
 }

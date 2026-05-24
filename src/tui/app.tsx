@@ -1,5 +1,6 @@
 import React, { useState, useCallback, useRef, useEffect } from "react";
 import { render, Box, Text, useInput, useApp } from "ink";
+import { resolve as resolvePath } from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
 import type { AgentEvent } from "../provider/types.js";
 import type { Provider } from "../provider/types.js";
@@ -7,6 +8,9 @@ import type { Agent } from "../agent.js";
 import type { DsccConfig } from "../config.js";
 import type { SubAgentManager } from "../tools/subagent/index.js";
 import type { ToolRegistry } from "../tools/registry.js";
+import type { SkillsManager } from "../skills/index.js";
+import type { PromptPin } from "../prompt-pin.js";
+import { REGION_SKILLS } from "../prompt-pin.js";
 import type { ToolCallInfo, ConversationEntry } from "./message.js";
 import { StatusBar } from "./status-bar.js";
 import { MessageList } from "./message-list.js";
@@ -18,6 +22,8 @@ interface AppProps {
   subAgentManager?: SubAgentManager;
   provider?: Provider;
   registry?: ToolRegistry;
+  skillsManager?: SkillsManager;
+  promptPin?: PromptPin;
 }
 
 // ---- Spawn wizard state machine ----
@@ -41,6 +47,8 @@ async function handleSlashCommand(
   agent: Agent,
   setEntries: React.Dispatch<React.SetStateAction<ConversationEntry[]>>,
   subAgentManager?: SubAgentManager,
+  skillsManager?: SkillsManager,
+  promptPin?: PromptPin,
 ): Promise<SlashResult> {
   const parts = cmd.trim().split(/\s+/);
   const name = parts[0]!.toLowerCase();
@@ -114,8 +122,54 @@ async function handleSlashCommand(
     case "/help": {
       return {
         type: "handled",
-        notice: "Commands: /model <name>, /effort <high|max>, /think [on|off], /compact, /spawn, /agents, /save [title], /sessions, /load <id>, /delete <id>, /config, /reset, /help",
+        notice: "Commands: /model <name>, /effort <high|max>, /think [on|off], /compact, /spawn, /agents, /skills, /skill install|refresh [path], /save [title], /sessions, /load <id>, /delete <id>, /config, /reset, /help",
       };
+    }
+    case "/skills": {
+      if (!skillsManager || skillsManager.count === 0) {
+        return { type: "handled", notice: "No skills installed. Add SKILL.md directories to .dscc/skills/ or ~/.dscc/skills/" };
+      }
+      const lines = skillsManager.getSkills().map((s) => {
+        const active = skillsManager.isActivated(s.meta.name) ? " \u2713" : "";
+        return `  ${s.meta.name}: ${s.meta.description} (${s.source})${active}`;
+      });
+      return { type: "handled", notice: `Skills (${skillsManager.count}):\n${lines.join("\n")}` };
+    }
+    case "/skill": {
+      if (!skillsManager) {
+        return { type: "handled", notice: "Skills system not available." };
+      }
+      const subCmd = arg?.toLowerCase();
+      if (subCmd === "refresh") {
+        const newSkills = await skillsManager.refresh();
+        // Update prompt with new skills section (pin.build() re-pins fingerprint)
+        if (promptPin) {
+          promptPin.setRegion(REGION_SKILLS, skillsManager.buildPromptSection());
+          agent.updateSystemPrompt(promptPin.build());
+        }
+        if (newSkills.length === 0) {
+          return { type: "handled", notice: `Skills refreshed. ${skillsManager.count} skill(s) total, no new skills found.` };
+        }
+        return { type: "handled", notice: `Skills refreshed. New: ${newSkills.join(", ")} (${skillsManager.count} total)` };
+      }
+      if (subCmd === "install") {
+        const skillPath = parts.slice(2).join(" ");
+        if (!skillPath) {
+          return { type: "handled", notice: "Usage: /skill install <path-to-skill-dir>" };
+        }
+        const fullPath = skillPath.startsWith("/") ? skillPath : resolvePath(skillPath);
+        const entry = await skillsManager.installFromPath(fullPath);
+        if (!entry) {
+          return { type: "handled", notice: `Failed to install skill from "${skillPath}". Ensure it has a valid SKILL.md.` };
+        }
+        // Update prompt with new skill in sorted position (pin.build() re-pins fingerprint)
+        if (promptPin) {
+          promptPin.setRegion(REGION_SKILLS, skillsManager.buildPromptSection());
+          agent.updateSystemPrompt(promptPin.build());
+        }
+        return { type: "handled", notice: `Skill "${entry.meta.name}" installed: ${entry.meta.description}` };
+      }
+      return { type: "handled", notice: "Usage: /skill install <path> | /skill refresh" };
     }
     case "/reset": {
       agent.reset();
@@ -231,7 +285,7 @@ function rebuildEntries(messages: Anthropic.MessageParam[]): ConversationEntry[]
 
 // ---- App component ----
 
-export function App({ agent, config, subAgentManager, provider, registry }: AppProps) {
+export function App({ agent, config, subAgentManager, provider, registry, skillsManager, promptPin }: AppProps) {
   const { exit } = useApp();
   const [entries, setEntries] = useState<ConversationEntry[]>([]);
   const [inputText, setInputText] = useState("");
@@ -239,6 +293,8 @@ export function App({ agent, config, subAgentManager, provider, registry }: AppP
   const [contextPercent, setContextPercent] = useState(0);
   const [promptTokens, setPromptTokens] = useState(0);
   const [cachePercent, setCachePercent] = useState(0);
+  const [stabilityPct, setStabilityPct] = useState(100);
+  const [pinFingerprint, setPinFingerprint] = useState(promptPin?.fingerprint ?? "");
   const [reactiveModel, setReactiveModel] = useState(config.model);
   const [reactiveEffort, setReactiveEffort] = useState(agent.getReasoningEffort());
   const currentAssistantRef = useRef<number>(-1);
@@ -357,6 +413,18 @@ export function App({ agent, config, subAgentManager, provider, registry }: AppP
           (event.usage.prompt_tokens / config.contextWindowTokens) * 100
         );
         setCachePercent(totalCache > 0 ? (event.usage.cache_read_input_tokens / totalCache) * 100 : 0);
+        break;
+      }
+
+      case "repin_check": {
+        setStabilityPct(event.stabilityPct);
+        setPinFingerprint(event.fingerprint);
+        if (event.drifted) {
+          setEntries((prev) => [
+            ...prev,
+            { id: Date.now(), type: "system", content: `⚠️ Pin drift detected [${event.fingerprint.slice(0, 8)}] — stability: ${event.stabilityPct.toFixed(0)}%` },
+          ]);
+        }
         break;
       }
 
@@ -515,7 +583,7 @@ export function App({ agent, config, subAgentManager, provider, registry }: AppP
         return;
       }
 
-      const result = await handleSlashCommand(text, agent, setEntries, subAgentManager);
+      const result = await handleSlashCommand(text, agent, setEntries, subAgentManager, skillsManager, promptPin);
       if (result.type === "pass") {
         setIsRunning(true);
         setEntries((prev) => [
@@ -566,6 +634,8 @@ export function App({ agent, config, subAgentManager, provider, registry }: AppP
         promptTokens={promptTokens}
         contextLimit={config.contextWindowTokens}
         cachePercent={cachePercent}
+        stabilityPct={stabilityPct}
+        pinFingerprint={pinFingerprint}
         isRunning={isRunning}
       />
       <Box flexDirection="column" flexGrow={1}>

@@ -118,6 +118,7 @@ describe("capToolResults", () => {
 describe("compressHistory", () => {
   const mockProvider: Provider = {
     stream: vi.fn(),
+    forkCall: vi.fn().mockResolvedValue(""),
     summarize: vi.fn().mockResolvedValue("Summary of earlier conversation."),
     setModel: vi.fn(),
     getModel: vi.fn().mockReturnValue("test-model"),

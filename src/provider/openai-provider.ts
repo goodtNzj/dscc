@@ -124,6 +124,44 @@ export class OpenAIProvider implements Provider {
   setModel(m: string): void { this.model = m; }
   getModel(): string { return this.model; }
 
+  /**
+   * Fork call: reuses the same [system + tools + messages] prefix as the main
+   * conversation for OpenAI-format endpoints.
+   *
+   * DeepSeek's prefix cache (OpenAI format) is keyed on the byte sequence of
+   * the request. Sending the same system + tool list + message history as the
+   * main agent ensures the cached prefix is reused. The appended extraction
+   * user message is the only new cost.
+   */
+  async forkCall(params: {
+    messages: Anthropic.MessageParam[];
+    system?: string;
+    tools?: ToolDefinition[];
+    maxTokens?: number;
+    signal?: AbortSignal;
+  }): Promise<string> {
+    const openaiMessages: OpenAI.ChatCompletionMessageParam[] = [];
+    if (params.system) {
+      openaiMessages.push({ role: "system", content: params.system });
+    }
+    openaiMessages.push(...translateMessages(params.messages));
+
+    const body: Record<string, unknown> = {
+      model: this.model,
+      max_tokens: params.maxTokens ?? 2048,
+      messages: openaiMessages,
+      ...(params.tools?.length ? { tools: translateTools(params.tools) } : {}),
+    };
+
+    const response = await this.client.chat.completions.create(
+      body as unknown as OpenAI.ChatCompletionCreateParamsNonStreaming,
+      { signal: params.signal as RequestInit["signal"] as undefined }
+    );
+
+    // Extract text only; ignore tool_use responses.
+    return response.choices[0]?.message?.content ?? "";
+  }
+
   async *stream(params: {
     messages: Anthropic.MessageParam[];
     system?: string;

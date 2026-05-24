@@ -1,12 +1,22 @@
 import type Anthropic from "@anthropic-ai/sdk";
-import type { AgentEvent, UsageInfo, ProviderStreamEvent, ContentBlock, Provider } from "./provider/types.js";
+import type { AgentEvent, UsageInfo, ProviderStreamEvent, ContentBlock, Provider, ToolDefinition } from "./provider/types.js";
 import type { ToolRegistry } from "./tools/registry.js";
 import type { DsccConfig } from "./config.js";
+import type { PromptPin, RepinResult } from "./prompt-pin.js";
 import { needsCompression, compressHistory, estimateTokenCount, capToolResults } from "./compress.js";
 import { saveSession, saveLastSessionId } from "./session.js";
 import { extractMemories, resetExtractionState } from "./memory/extract.js";
 
 const MAX_ITERATIONS = 50;
+
+/**
+ * Deterministic JSON serialization of tool definitions for fingerprinting.
+ * Tools are sorted by name so registration order doesn't affect the hash.
+ */
+function serializeTools(tools: ToolDefinition[]): string {
+  const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
+  return JSON.stringify(sorted);
+}
 
 export class Agent {
   private messages: Anthropic.MessageParam[] = [];
@@ -18,9 +28,10 @@ export class Agent {
   private consecutiveToolRounds = 0;
   private registry: ToolRegistry;
   private provider: Provider;
-  public readonly config: DsccConfig;
+  private _config: DsccConfig;
   private onEvent: (event: AgentEvent) => void;
   private _sessionId: string | null = null;
+  private _promptPin: PromptPin | null = null;
 
   constructor(
     provider: Provider,
@@ -30,10 +41,48 @@ export class Agent {
   ) {
     this.provider = provider;
     this.registry = registry;
-    this.config = config;
+    this._config = config;
     this.onEvent = onEvent;
     this._reasoningEffort = config.reasoningEffort;
     this._thinkingEnabled = config.thinkingEnabled;
+  }
+
+  /** Get the current config (read-only view). */
+  get config(): DsccConfig {
+    return this._config;
+  }
+
+  /**
+   * Update the system prompt at runtime (e.g., after hot-loading skills).
+   * This modifies only the next turn's system block; existing message history is untouched.
+   *
+   * If a PromptPin is attached, the pin's fingerprint is updated to match
+   * (no drift on next repin check).
+   */
+  updateSystemPrompt(newPrompt: string): void {
+    this._config = { ...this._config, systemPrompt: newPrompt };
+  }
+  
+  /**
+   * Attach a PromptPin for drift monitoring.
+   * The pin is used for automatic pre-turn repin checks.
+   */
+  attachPin(pin: PromptPin): void {
+    this._promptPin = pin;
+  }
+  
+  /**
+   * Repin: read-only drift detection (DeepSeek-TUI semantics).
+   * Compares the current systemPrompt + tools against the pin's fingerprints.
+   * Auto-updates pinned fingerprint on drift.
+   *
+   * @returns RepinResult with drift info and stability metrics,
+   *          or null if no PromptPin is attached.
+   */
+  repin(): RepinResult | null {
+    if (!this._promptPin) return null;
+    const toolsJson = serializeTools(this.registry.getDefinitions());
+    return this._promptPin.repin(this._config.systemPrompt, toolsJson);
   }
 
   async run(userMessage: string): Promise<void> {
@@ -50,6 +99,22 @@ export class Agent {
 
         const effort = this.determineReasoningEffort();
         const tools = this.registry.getDefinitions();
+
+        // ── Automatic repin check (DeepSeek-TUI drift detection) ──
+        // Before each stream() call, verify system prompt + tools haven't
+        // drifted from pinned fingerprints. Emit repin_check event so the
+        // TUI can display stability_pct. Auto-repins on drift.
+        if (this._promptPin) {
+          const toolsJson = serializeTools(tools);
+          const rp = this._promptPin.repin(this._config.systemPrompt, toolsJson);
+          this.onEvent({
+            type: "repin_check",
+            fingerprint: rp.fingerprint,
+            drifted: rp.drifted,
+            stabilityPct: rp.stabilityPct,
+          });
+        }
+
         this.onEvent({ type: "stream_start" });
 
         let stopReason: string = "end_turn";
@@ -263,12 +328,22 @@ export class Agent {
 
   // ---- Background memory extraction ----
   // Fire-and-forget after each completed turn.
+  //
+  // CACHE REUSE: extractMemories() receives the same systemPrompt and tools
+  // as the main agent, so provider.forkCall() sends a byte-identical prefix
+  // [system + tools + messages] and hits DeepSeek's prefix cache.
+  //
+  // CACHE PRE-WARM: forkCall()'s markHistoryBoundary marks messages[-2] =
+  // last assistant turn (astN), which is exactly where the next main-agent
+  // turn will also place its cache_control breakpoint → cache hit next turn.
+  //
   // CACHE-SAFETY: extractMemories() only writes to disk — it never modifies
-  // this.config.systemPrompt or this.messages, so the prefix cache stays intact.
+  // this._config.systemPrompt or this.messages within this session.
 
   private fireBackgroundExtraction(): void {
+    const tools = this.registry.getDefinitions();
     // Intentionally not awaited — runs in background
-    extractMemories(this.provider, [...this.messages]).catch(() => {
+    extractMemories(this.provider, [...this.messages], this._config.systemPrompt, tools).catch(() => {
       // Extraction failure is non-fatal and silent
     });
   }

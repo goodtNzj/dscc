@@ -45,6 +45,28 @@ export interface Provider {
     signal?: AbortSignal;
   }): AsyncGenerator<ProviderStreamEvent>;
 
+  /**
+   * Fork call: one-shot non-streaming call that reuses the existing conversation
+   * as cache context. The caller appends a new user message at the end of
+   * `messages`; the same `system` and `tools` as the main agent must be passed
+   * so the token prefix is byte-identical → cache hit on everything already
+   * warmed by the main conversation.
+   *
+   * Returns the response text. Tool-use blocks in the response are ignored.
+   *
+   * ## Cache pre-warm effect
+   * markHistoryBoundary marks `messages[-2]` = last real assistant turn.
+   * Next main-agent turn also marks the same position → extraction pre-warms
+   * the cache entry that the next turn will hit.
+   */
+  forkCall(params: {
+    messages: Anthropic.MessageParam[];
+    system?: string;
+    tools?: ToolDefinition[];
+    maxTokens?: number;
+    signal?: AbortSignal;
+  }): Promise<string>;
+
   summarize(prompt: string, signal?: AbortSignal): Promise<string>;
 
   setModel(model: string): void;
@@ -63,6 +85,7 @@ export type AgentEvent =
   | { type: "tool_execution_start"; id: string; name: string }
   | { type: "tool_execution_complete"; id: string; name: string; result: string; is_error: boolean }
   | { type: "turn_complete"; usage: UsageInfo }
+  | { type: "repin_check"; fingerprint: string; drifted: boolean; stabilityPct: number }
   | { type: "compression_start" }
   | { type: "compression_complete"; turnsSummarized: number }
   | { type: "agent_complete" }

@@ -1,44 +1,48 @@
 /**
- * Background memory extraction.
+ * Background memory extraction — cache-reusing fork pattern.
  *
  * Runs at the end of each completed agent turn (fire-and-forget) and extracts
  * durable memories from the conversation without blocking the user.
  *
+ * ## Cache reuse via fork
+ *
+ * Instead of provider.summarize() (a brand-new API call with a different system
+ * prompt → full cache miss), this module uses provider.forkCall():
+ *
+ *   forkMessages = [...mainMessages, extractionUserMsg]
+ *
+ * Same system prompt + same tools + same message history ⇒ the token prefix
+ * sent to DeepSeek is byte-identical to the main agent's last request, so
+ * DeepSeek's prefix cache is hit for everything already warmed.
+ *
+ * ## Cache pre-warm bonus
+ *
+ * markHistoryBoundary stamps cache_control on forkMessages[-2] = the last real
+ * assistant turn (astN). The NEXT main-agent turn also stamps that same
+ * position, so the fork call pre-warms the boundary the next turn will hit.
+ *
  * ## Cache-safety invariant
  *
- * DeepSeek's prefix cache is byte-exact: a request hits the cache only when its
- * full prefix matches a previously-persisted cache unit. The memory extraction
- * operates under a strict contract:
+ *   1. NEVER modifies the in-memory system prompt or message history.
+ *   2. Writes extracted memories ONLY to disk (~/.dscc/memory/).
+ *   3. Updated memories take effect only in the NEXT session.
  *
- *   1. It NEVER modifies the in-memory system prompt (config.systemPrompt).
- *   2. It writes extracted memories ONLY to disk (~/.dscc/memory/).
- *   3. The updated memory content only takes effect in the NEXT session,
- *      when buildConfig() rebuilds the system prompt from disk.
- *
- * This guarantees that the system prompt prefix remains byte-identical across
- * all API calls within a single session, preserving the cache hit rate.
+ * This guarantees the system prompt prefix stays byte-identical across all API
+ * calls within a session, preserving the main-agent cache hit rate.
  *
  * ## Trigger conditions
  *
- * - Fires after each successful agent turn (agent_complete event)
- * - Skipped if the agent already used memory_write tool during this turn
- *   (mutual exclusion — avoids duplicating what the agent explicitly saved)
- * - Cursor-based: only processes messages added since the last extraction
- * - Throttled: at least 2 new user turns since last extraction before running
- *
- * ## Design (simplified from start-claude-code's forked-agent pattern)
- *
- * Since dscc doesn't have forked-agent infrastructure, we use a simpler approach:
- * a single provider.summarize() call with an extraction-focused prompt that
- * produces structured output (filename + content pairs), which we then write
- * to disk. This avoids multi-turn agent loops and keeps cost minimal.
+ * - Fires after each successful agent turn (agent_complete event).
+ * - Skipped if agent used memory_write tool during this turn (mutual exclusion).
+ * - Cursor-based: only counts messages added since the last extraction.
+ * - Throttled: at least MIN_TURNS_THRESHOLD new user turns before running.
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
 import { readFile, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { Provider } from "../provider/types.js";
+import type { Provider, ToolDefinition } from "../provider/types.js";
 import { getMemoryDir, getMemoryEntrypoint, ensureMemoryDir } from "./paths.js";
 import { scanMemoryFiles, formatMemoryManifest } from "./scan.js";
 
@@ -46,9 +50,6 @@ import { scanMemoryFiles, formatMemoryManifest } from "./scan.js";
 
 /** Minimum new user turns before extraction fires. */
 const MIN_TURNS_THRESHOLD = 2;
-
-/** Maximum characters of conversation to feed into the extraction prompt. */
-const MAX_CONTEXT_CHARS = 30_000;
 
 // ── State ──────────────────────────────────────────────────────────────────────
 
@@ -61,37 +62,34 @@ let turnsSinceExtraction = 0;
 /** Overlap guard. */
 let extractionInProgress = false;
 
-// ── Extraction prompt ──────────────────────────────────────────────────────────
+// ── Extraction user message ─────────────────────────────────────────────────────
+//
+// Appended to the conversation snapshot as a new user message.  The model
+// already has the full context in its context window, so we only need to
+// instruct *what* to extract and *how* to format it.
 
-function buildExtractionPrompt(
-  conversationSnippet: string,
-  existingMemories: string,
-): string {
-  return `You are a memory extraction agent. Your job is to identify durable facts from the conversation that should be persisted as memories for future sessions.
+function buildExtractionUserMessage(existingMemories: string): string {
+  return `<extraction_task>
+Review our conversation so far and identify any new, durable facts worth persisting as memories for future sessions.
 
 ## Existing memories
 ${existingMemories || "(none)"}
 
-## Recent conversation
-${conversationSnippet}
-
-## Instructions
-
-Analyze the conversation above and extract any new, non-obvious facts worth persisting across sessions. Focus on:
+## What to extract
 - User preferences, role, or expertise (type: user)
-- Corrections or confirmations of your approach (type: feedback)
-- Project context not derivable from code (type: project)
-- External system references (type: reference)
+- Corrections or confirmations of your behavior (type: feedback)
+- Project-specific context not derivable from code (type: project)
+- External system or service references (type: reference)
 
-Do NOT extract:
-- Code patterns, file paths, or architecture (derivable from the project)
+## What NOT to extract
+- Code patterns, file paths, or architecture (derivable from the project itself)
 - Ephemeral task state or in-progress work
-- Anything already covered by existing memories
-- Debug solutions (the fix is in the code)
+- Anything already covered by existing memories above
+- Bug fixes (the fix lives in the code, not in memory)
 
-If there is NOTHING worth saving, respond with exactly: NO_MEMORIES
+If there is NOTHING new worth saving, respond with exactly: NO_MEMORIES
 
-Otherwise, respond with one or more memory blocks in this exact format (no other text):
+Otherwise output one or more memory blocks below (no prose, no tool calls):
 
 ===MEMORY===
 filename: <filename.md>
@@ -104,7 +102,9 @@ type: <user|feedback|project|reference>
 <memory content>
 ===END===
 
-You may output multiple ===MEMORY=== ... ===END=== blocks if needed.`;
+You may output multiple ===MEMORY=== ... ===END=== blocks.
+**Do not call any tools. Output structured text only.**
+</extraction_task>`;
 }
 
 // ── Parsing ────────────────────────────────────────────────────────────────────
@@ -143,58 +143,6 @@ function parseExtractionResult(raw: string): ExtractedMemory[] {
   return memories;
 }
 
-// ── Conversation serialization ─────────────────────────────────────────────────
-
-function serializeMessages(
-  messages: Anthropic.MessageParam[],
-  startIndex: number,
-): string {
-  const parts: string[] = [];
-  let totalChars = 0;
-
-  for (let i = startIndex; i < messages.length; i++) {
-    const msg = messages[i]!;
-    let text = "";
-
-    if (msg.role === "user") {
-      if (typeof msg.content === "string") {
-        text = `User: ${msg.content}`;
-      } else if (Array.isArray(msg.content)) {
-        // Extract text from content blocks, skip tool results for brevity
-        const textParts = msg.content
-          .filter((b): b is { type: "text"; text: string } => b.type === "text")
-          .map((b) => b.text);
-        if (textParts.length > 0) {
-          text = `User: ${textParts.join("\n")}`;
-        }
-      }
-    } else if (msg.role === "assistant") {
-      if (typeof msg.content === "string") {
-        text = `Assistant: ${msg.content}`;
-      } else if (Array.isArray(msg.content)) {
-        const textParts = (msg.content as Array<{ type: string; text?: string }>)
-          .filter((b) => b.type === "text" && b.text)
-          .map((b) => b.text!);
-        if (textParts.length > 0) {
-          text = `Assistant: ${textParts.join("\n")}`;
-        }
-      }
-    }
-
-    if (text) {
-      if (totalChars + text.length > MAX_CONTEXT_CHARS) {
-        // Truncate last chunk to fit
-        parts.push(text.slice(0, MAX_CONTEXT_CHARS - totalChars));
-        break;
-      }
-      parts.push(text);
-      totalChars += text.length;
-    }
-  }
-
-  return parts.join("\n\n");
-}
-
 // ── Check if agent used memory_write this turn ─────────────────────────────────
 
 function hasMemoryWritesSince(
@@ -220,6 +168,10 @@ function hasMemoryWritesSince(
 /**
  * Run background memory extraction. Fire-and-forget — errors are swallowed.
  *
+ * CACHE REUSE: Uses provider.forkCall() with the same system prompt and tools
+ * as the main agent, so the [system + tools + messages] prefix is byte-identical
+ * to the main agent's last request → DeepSeek cache hit.
+ *
  * CACHE-SAFETY: This function only writes to disk. It never touches the
  * in-memory system prompt, message history, or any state that affects
  * the cache prefix of subsequent API calls within this session.
@@ -227,6 +179,8 @@ function hasMemoryWritesSince(
 export async function extractMemories(
   provider: Provider,
   messages: Anthropic.MessageParam[],
+  systemPrompt: string,
+  tools: ToolDefinition[],
 ): Promise<void> {
   // Guard: prevent overlapping extractions
   if (extractionInProgress) return;
@@ -249,25 +203,33 @@ export async function extractMemories(
   }
 
   extractionInProgress = true;
-  const startIdx = lastExtractedIndex;
 
   try {
     const memoryDir = getMemoryDir();
     await ensureMemoryDir();
 
-    // Serialize recent conversation for the extraction prompt
-    const snippet = serializeMessages(messages, startIdx);
-    if (!snippet.trim()) {
-      return;
-    }
-
     // Scan existing memories to avoid duplicates
     const existingHeaders = await scanMemoryFiles(memoryDir);
     const existingManifest = formatMemoryManifest(existingHeaders);
 
-    // Call provider to extract memories (separate API call — cache-safe)
-    const prompt = buildExtractionPrompt(snippet, existingManifest);
-    const result = await provider.summarize(prompt);
+    // Build fork messages: same history + extraction user message at end.
+    // The model sees the full conversation in context — no serialization needed.
+    const extractionMsg: Anthropic.MessageParam = {
+      role: "user",
+      content: buildExtractionUserMessage(existingManifest),
+    };
+    const forkMessages = [...messages, extractionMsg];
+
+    // Fork call: same system + same tools → byte-identical prefix → cache hit.
+    // markHistoryBoundary (inside forkCall) stamps cache_control on
+    // forkMessages[-2] = last real assistant turn, pre-warming the boundary
+    // that the next main-agent turn will also mark.
+    const result = await provider.forkCall({
+      messages: forkMessages,
+      system: systemPrompt,
+      tools: tools.length > 0 ? tools : undefined,
+      maxTokens: 2048,
+    });
 
     // Parse the result
     const extracted = parseExtractionResult(result);
@@ -287,7 +249,7 @@ export async function extractMemories(
     }
 
     // Update MEMORY.md index with new entries
-    await updateMemoryIndex(memoryDir, extracted);
+    await updateMemoryIndex(extracted);
 
     // Advance cursor
     lastExtractedIndex = messages.length;
@@ -303,7 +265,6 @@ export async function extractMemories(
  * Append new entries to MEMORY.md index file.
  */
 async function updateMemoryIndex(
-  memoryDir: string,
   memories: ExtractedMemory[],
 ): Promise<void> {
   const entrypoint = getMemoryEntrypoint();

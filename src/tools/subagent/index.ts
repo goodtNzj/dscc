@@ -2,7 +2,7 @@
 // Exports the registration function that wires agent_open/eval/close
 // into the parent's tool registry.
 
-import type Anthropic from "@anthropic-ai/sdk";
+import type { Message } from "../../provider/types.js";
 import type { Provider } from "../../provider/types.js";
 import type { ToolRegistry } from "../registry.js";
 import { SubAgentManager } from "./manager.js";
@@ -24,7 +24,7 @@ export function registerSubAgentTools(
   registry: ToolRegistry,
   manager: SubAgentManager,
   provider: Provider,
-  getParentMessages: () => Anthropic.MessageParam[],
+  getParentMessages: () => Message[],
 ): void {
   // ---- agent_open ----
   registry.register(AGENT_OPEN_TOOL, async (input) => {

@@ -1,5 +1,4 @@
-import type Anthropic from "@anthropic-ai/sdk";
-import type { AgentEvent, UsageInfo, ProviderStreamEvent, ContentBlock, Provider, ToolDefinition } from "./provider/types.js";
+import type { Message, AgentEvent, UsageInfo, ContentBlock, ToolUseBlock, Provider, ToolDefinition } from "./provider/types.js";
 import type { ToolRegistry } from "./tools/registry.js";
 import type { DsccConfig } from "./config.js";
 import type { PromptPin, RepinResult } from "./prompt-pin.js";
@@ -19,7 +18,7 @@ function serializeTools(tools: ToolDefinition[]): string {
 }
 
 export class Agent {
-  private messages: Anthropic.MessageParam[] = [];
+  private messages: Message[] = [];
   private abortController: AbortController | null = null;
   private _lastUsage: UsageInfo | null = null;
   private _totalUsage = { prompt: 0, completion: 0, cacheHit: 0, cacheMiss: 0 };
@@ -62,7 +61,7 @@ export class Agent {
   updateSystemPrompt(newPrompt: string): void {
     this._config = { ...this._config, systemPrompt: newPrompt };
   }
-  
+
   /**
    * Attach a PromptPin for drift monitoring.
    * The pin is used for automatic pre-turn repin checks.
@@ -70,7 +69,7 @@ export class Agent {
   attachPin(pin: PromptPin): void {
     this._promptPin = pin;
   }
-  
+
   /**
    * Repin: read-only drift detection (DeepSeek-TUI semantics).
    * Compares the current systemPrompt + tools against the pin's fingerprints.
@@ -86,7 +85,7 @@ export class Agent {
   }
 
   async run(userMessage: string): Promise<void> {
-    this.messages.push({ role: "user", content: userMessage });
+    this.messages.push({ role: "user", content: userMessage, timestamp: Date.now() });
     this.consecutiveToolRounds = 0;
     this.abortController = new AbortController();
 
@@ -101,9 +100,6 @@ export class Agent {
         const tools = this.registry.getDefinitions();
 
         // ── Automatic repin check (DeepSeek-TUI drift detection) ──
-        // Before each stream() call, verify system prompt + tools haven't
-        // drifted from pinned fingerprints. Emit repin_check event so the
-        // TUI can display stability_pct. Auto-repins on drift.
         if (this._promptPin) {
           const toolsJson = serializeTools(tools);
           const rp = this._promptPin.repin(this._config.systemPrompt, toolsJson);
@@ -177,7 +173,7 @@ export class Agent {
         }
 
         // Append assistant message
-        this.messages.push({ role: "assistant", content: contentBlocks as Anthropic.ContentBlockParam[] });
+        this.messages.push({ role: "assistant", content: contentBlocks as any, timestamp: Date.now() });
 
         if (usage) {
           this._lastUsage = usage;
@@ -190,7 +186,7 @@ export class Agent {
 
         // Check for tool calls
         const toolUseBlocks = contentBlocks.filter(
-          (b): b is Anthropic.ToolUseBlock => b.type === "tool_use"
+          (b): b is ToolUseBlock => b.type === "tool_use"
         );
 
         if (toolUseBlocks.length === 0 || stopReason !== "tool_use") {
@@ -201,7 +197,7 @@ export class Agent {
         }
 
         // Execute tools
-        const toolResults: Anthropic.ToolResultBlockParam[] = [];
+        const toolResults: { type: "tool_result"; tool_use_id: string; content: string }[] = [];
         for (const toolUse of toolUseBlocks) {
           this.onEvent({ type: "tool_execution_start", id: toolUse.id, name: toolUse.name });
           const result = await this.registry.execute(toolUse.name, toolUse.input as Record<string, unknown>);
@@ -216,11 +212,9 @@ export class Agent {
         }
 
         // Cap oversized tool results before storing them in the append-only log.
-        // This mirrors Reasonix's TURN_END_RESULT_CAP: the model already saw the
-        // full output during this turn; subsequent turns only need a compact form.
-        const toolResultMsg: Anthropic.MessageParam = { role: "user", content: toolResults };
-        const [capped] = capToolResults([toolResultMsg]);
-        this.messages.push(capped!);
+        const toolResultMsg: Message = { role: "user", content: toolResults as any, timestamp: Date.now() };
+        const [capped] = capToolResults([toolResultMsg] as any);
+        this.messages.push(capped! as Message);
         this.consecutiveToolRounds++;
       }
 
@@ -242,6 +236,7 @@ export class Agent {
     this._lastUsage = null;
     this._totalUsage = { prompt: 0, completion: 0, cacheHit: 0, cacheMiss: 0 };
     this.consecutiveToolRounds = 0;
+    this.abortController = null;
     resetExtractionState();
   }
 
@@ -267,7 +262,7 @@ export class Agent {
   }
 
   setModel(model: string): void {
-    this.config.model = model;
+    this._config.model = model;
     this.provider.setModel(model);
   }
 
@@ -291,7 +286,7 @@ export class Agent {
   private async maybeCompress(): Promise<void> {
     const estimated = this._lastUsage
       ? this._lastUsage.prompt_tokens
-      : estimateTokenCount(this.messages);
+      : estimateTokenCount(this.messages as any);
 
     if (!needsCompression(this._lastUsage, estimated, this.config.contextWindowTokens)) {
       return;
@@ -300,9 +295,9 @@ export class Agent {
     this.onEvent({ type: "compression_start" });
 
     try {
-      const result = await compressHistory(this.provider, this.messages, this.abortController?.signal);
+      const result = await compressHistory(this.provider, this.messages as any, this.abortController?.signal);
       if (result.turnsSummarized > 0) {
-        this.messages = result.messages;
+        this.messages = result.messages as any;
         this._lastUsage = null;
         this.onEvent({ type: "compression_complete", turnsSummarized: result.turnsSummarized });
       }
@@ -327,37 +322,20 @@ export class Agent {
   }
 
   // ---- Background memory extraction ----
-  // Fire-and-forget after each completed turn.
-  //
-  // CACHE REUSE: extractMemories() receives the same systemPrompt and tools
-  // as the main agent, so provider.forkCall() sends a byte-identical prefix
-  // [system + tools + messages] and hits DeepSeek's prefix cache.
-  //
-  // CACHE PRE-WARM: forkCall()'s markHistoryBoundary marks messages[-2] =
-  // last assistant turn (astN), which is exactly where the next main-agent
-  // turn will also place its cache_control breakpoint → cache hit next turn.
-  //
-  // CACHE-SAFETY: extractMemories() only writes to disk — it never modifies
-  // this._config.systemPrompt or this.messages within this session.
 
   private fireBackgroundExtraction(): void {
     const tools = this.registry.getDefinitions();
-    // Intentionally not awaited — runs in background
-    extractMemories(this.provider, [...this.messages], this._config.systemPrompt, tools).catch(() => {
+    extractMemories(this.provider, [...this.messages] as any, this._config.systemPrompt, tools).catch(() => {
       // Extraction failure is non-fatal and silent
     });
   }
 
   // ---- Manual /compact ----
-  // More aggressive than auto-compress: keeps only 2 recent turns (vs 4).
-  // CACHE-SAFETY: The anchor turns (first 2 user turns) are always preserved,
-  // so the immutable prefix that DeepSeek has already cached remains intact.
 
   async compact(): Promise<{ turnsSummarized: number; messagesBefore: number; messagesAfter: number }> {
     const before = this.messages.length;
 
     if (before < 6) {
-      // Not enough history to compact
       return { turnsSummarized: 0, messagesBefore: before, messagesAfter: before };
     }
 
@@ -365,14 +343,14 @@ export class Agent {
 
     const result = await compressHistory(
       this.provider,
-      this.messages,
-      undefined, // no abort signal for manual compact
+      this.messages as any,
+      undefined,
       { keepRecentTurns: 2 },
     );
 
     if (result.turnsSummarized > 0) {
-      this.messages = result.messages;
-      this._lastUsage = null; // force re-estimate on next turn
+      this.messages = result.messages as any;
+      this._lastUsage = null;
       this.onEvent({ type: "compression_complete", turnsSummarized: result.turnsSummarized });
     }
 
@@ -387,12 +365,12 @@ export class Agent {
     return this._sessionId;
   }
 
-  async loadMessages(messages: Anthropic.MessageParam[]): Promise<void> {
+  async loadMessages(messages: Message[]): Promise<void> {
     this.messages = messages;
     this._lastUsage = null;
   }
 
-  getMessages(): Anthropic.MessageParam[] {
+  getMessages(): Message[] {
     return this.messages;
   }
 }

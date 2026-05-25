@@ -2,7 +2,7 @@
 // Modelled after CodeWhale's SubAgentManager with concurrency cap,
 // non-blocking open, and timeout-aware eval.
 
-import type Anthropic from "@anthropic-ai/sdk";
+import type { Message } from "../../provider/types.js";
 import type { Provider } from "../../provider/types.js";
 import { ToolRegistry } from "../registry.js";
 import type { SubAgentRecord, SubAgentRole, SubAgentConfig } from "./types.js";
@@ -48,7 +48,7 @@ export class SubAgentManager {
     task: string,
     provider: Provider,
     registry: ToolRegistry,
-    parentMessages?: Anthropic.MessageParam[],
+    parentMessages?: Message[],
     forkContext?: boolean,
     customSystemPrompt?: string,
     allowedTools?: string[],

@@ -1,11 +1,28 @@
-import type Anthropic from "@anthropic-ai/sdk";
+// dscc type definitions — re-exports pi SDK types + dscc-specific types.
+// The AgentEvent union is dscc's own TUI-facing event format, mapped from pi AgentEvent.
+// The Provider interface is used by the sub-agent system; implemented by PiProviderAdapter.
 
-// ---- Content block types (Anthropic-style, used internally) ----
+import type { Usage, TextContent, ThinkingContent, ToolCall } from "@earendil-works/pi-ai";
 
-export type ContentBlock = Anthropic.ContentBlock;
-export type TextBlock = Anthropic.TextBlock;
-export type ThinkingBlock = Anthropic.ThinkingBlock;
-export type ToolUseBlock = Anthropic.ToolUseBlock;
+// ---- Simple Message type (for message history, session, provider calls) ----
+// Plain data structure — not pi SDK's rich Message type with api/provider/model metadata.
+
+export type Message =
+  | { role: "user"; content: string; timestamp: number }
+  | { role: "assistant"; content: ContentBlock[]; timestamp: number }
+  | { role: "user"; content: ToolResultBlock[]; timestamp: number };
+
+export type ToolResultBlock = { type: "tool_result"; tool_use_id: string; content: string };
+
+// ---- Content block types (internal, used by subagent runtime) ----
+// These match the Anthropic-compatible format emitted by PiProviderAdapter.
+
+export type ContentBlock = TextBlock | ThinkingContentInternal | ToolUseBlock;
+export type TextBlock = { type: "text"; text: string };
+export type ThinkingContentInternal = { type: "thinking"; thinking: string };
+export type ToolUseBlock = { type: "tool_use"; id: string; name: string; input: Record<string, unknown> };
+
+// ---- Tool definition (dscc format, for backward compat with existing tools) ----
 
 export type ToolDefinition = {
   name: string;
@@ -13,7 +30,7 @@ export type ToolDefinition = {
   input_schema: Record<string, unknown>;
 };
 
-// ---- Usage ----
+// ---- Usage (dscc format — maps from pi Usage) ----
 
 export interface UsageInfo {
   prompt_tokens: number;
@@ -23,7 +40,17 @@ export interface UsageInfo {
   cache_creation_input_tokens: number;
 }
 
-// ---- Normalized stream events (provider → agent) ----
+export function usageFromPi(usage: Usage): UsageInfo {
+  return {
+    prompt_tokens: usage.input,
+    completion_tokens: usage.output,
+    total_tokens: usage.totalTokens,
+    cache_read_input_tokens: usage.cacheRead,
+    cache_creation_input_tokens: usage.cacheWrite,
+  };
+}
+
+// ---- Normalized stream events (provider → agent/subagent) ----
 
 export type ProviderStreamEvent =
   | { type: "thinking_delta"; text: string }
@@ -32,11 +59,12 @@ export type ProviderStreamEvent =
   | { type: "tool_call_delta"; id: string; arguments_delta: string }
   | { type: "message_complete"; stop_reason: "end_turn" | "tool_use" | "max_tokens"; content_blocks: ContentBlock[]; usage: UsageInfo };
 
-// ---- Provider interface ----
+// ---- Provider interface (used by sub-agent system) ----
+// Implemented by PiProviderAdapter which wraps pi SDK.
 
 export interface Provider {
   stream(params: {
-    messages: Anthropic.MessageParam[];
+    messages: Message[];
     system?: string;
     tools?: ToolDefinition[];
     thinking?: boolean;
@@ -45,22 +73,8 @@ export interface Provider {
     signal?: AbortSignal;
   }): AsyncGenerator<ProviderStreamEvent>;
 
-  /**
-   * Fork call: one-shot non-streaming call that reuses the existing conversation
-   * as cache context. The caller appends a new user message at the end of
-   * `messages`; the same `system` and `tools` as the main agent must be passed
-   * so the token prefix is byte-identical → cache hit on everything already
-   * warmed by the main conversation.
-   *
-   * Returns the response text. Tool-use blocks in the response are ignored.
-   *
-   * ## Cache pre-warm effect
-   * markHistoryBoundary marks `messages[-2]` = last real assistant turn.
-   * Next main-agent turn also marks the same position → extraction pre-warms
-   * the cache entry that the next turn will hit.
-   */
   forkCall(params: {
-    messages: Anthropic.MessageParam[];
+    messages: Message[];
     system?: string;
     tools?: ToolDefinition[];
     maxTokens?: number;
@@ -74,6 +88,8 @@ export interface Provider {
 }
 
 // ---- Agent Events (agent → TUI) ----
+// These types are produced by the event-mapper layer that translates pi AgentEvent
+// into dscc's TUI format.
 
 export type AgentEvent =
   | { type: "stream_start" }

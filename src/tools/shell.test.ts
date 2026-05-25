@@ -109,7 +109,7 @@ describe("shell tool", () => {
     registerShellTool(registry);
 
     const resultPromise = registry.execute("shell", { command: "sleep 100" });
-    const mockError = { code: null, killed: true, name: "Error" } as ExecException;
+    const mockError = { code: null, killed: true, name: "Error", message: "mock" } as unknown as ExecException;
     const { exec } = await import("node:child_process");
     const callback = vi.mocked(exec).mock.calls[vi.mocked(exec).mock.calls.length - 1]![2] as (
       error: ExecException | null,

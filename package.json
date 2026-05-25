@@ -20,10 +20,13 @@
   "packageManager": "pnpm@10.33.3",
   "dependencies": {
     "@anthropic-ai/sdk": "^0.95.1",
+    "@earendil-works/pi-agent-core": "^0.75.5",
+    "@earendil-works/pi-ai": "^0.75.5",
     "chalk": "^5.6.2",
     "ink": "^7.0.2",
     "openai": "^6.37.0",
-    "react": "^19.2.6"
+    "react": "^19.2.6",
+    "typebox": "^1.1.38"
   },
   "devDependencies": {
     "@types/node": "^25.6.2",

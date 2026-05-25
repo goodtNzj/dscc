@@ -2,7 +2,7 @@ import { readFile, writeFile, mkdir, readdir, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import type Anthropic from "@anthropic-ai/sdk";
+import type { Message } from "./provider/types.js";
 
 const SESSION_DIR = join(homedir(), ".dscc", "sessions");
 
@@ -18,7 +18,7 @@ export interface SessionMeta {
 
 export interface SessionData {
   meta: SessionMeta;
-  messages: Anthropic.MessageParam[];
+  messages: Message[];
 }
 
 function sessionPath(id: string): string {
@@ -33,7 +33,7 @@ function generateId(): string {
 
 export async function saveSession(
   id: string | null,
-  messages: Anthropic.MessageParam[],
+  messages: Message[],
   meta: Partial<SessionMeta>
 ): Promise<string> {
   await mkdir(SESSION_DIR, { recursive: true });

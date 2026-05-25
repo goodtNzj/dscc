@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useRef, useEffect } from "react";
 import { render, Box, Text, useInput, useApp } from "ink";
 import { resolve as resolvePath } from "node:path";
-import type Anthropic from "@anthropic-ai/sdk";
+import type { Message } from "../provider/types.js";
 import type { AgentEvent } from "../provider/types.js";
 import type { Provider } from "../provider/types.js";
 import type { Agent } from "../agent.js";
@@ -216,7 +216,7 @@ async function handleSlashCommand(
 
 // ---- Rebuild TUI entries from persisted messages ----
 
-function rebuildEntries(messages: Anthropic.MessageParam[]): ConversationEntry[] {
+function rebuildEntries(messages: Message[]): ConversationEntry[] {
   const entries: ConversationEntry[] = [];
   let counter = 0;
 
@@ -228,7 +228,7 @@ function rebuildEntries(messages: Anthropic.MessageParam[]): ConversationEntry[]
         entries.push({ id: counter, type: "user", content: c });
       } else {
         // tool results — display as system summary
-        const blocks = c as Anthropic.ContentBlockParam[];
+        const blocks = c as any[];
         const toolResults = blocks.filter((b) => b.type === "tool_result");
         if (toolResults.length > 0) {
           entries.push({
@@ -248,7 +248,7 @@ function rebuildEntries(messages: Anthropic.MessageParam[]): ConversationEntry[]
       }
     } else if (msg.role === "assistant") {
       const c = msg.content;
-      const blocks = typeof c === "string" ? [{ type: "text" as const, text: c }] : (c as Anthropic.ContentBlockParam[]);
+      const blocks = typeof c === "string" ? [{ type: "text" as const, text: c }] : (c as any[]);
 
       const textParts: string[] = [];
       const thinkingParts: string[] = [];

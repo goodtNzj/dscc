@@ -1,11 +1,8 @@
-#!/usr/bin/env node
-
 import React from "react";
 import { render } from "ink";
 import { readConfigFile, promptConfig, buildConfig, buildPromptPin } from "./config.js";
 import type { DsccConfig } from "./config.js";
-import { AnthropicProvider } from "./provider/anthropic-provider.js";
-import { OpenAIProvider } from "./provider/openai-provider.js";
+import { PiProviderAdapter } from "./provider/pi-adapter.js";
 import type { Provider } from "./provider/types.js";
 import { ToolRegistry } from "./tools/registry.js";
 import { registerShellTool } from "./tools/shell.js";
@@ -21,14 +18,7 @@ import { Agent } from "./agent.js";
 import { App } from "./tui/app.js";
 
 function createProvider(config: DsccConfig): Provider {
-  if (config.apiFormat === "openai") {
-    return new OpenAIProvider({
-      apiKey: config.apiKey,
-      baseUrl: config.baseUrl,
-      model: config.model,
-    });
-  }
-  return new AnthropicProvider({
+  return new PiProviderAdapter({
     apiKey: config.apiKey,
     baseUrl: config.baseUrl,
     model: config.model,
@@ -89,7 +79,7 @@ async function main() {
 
   const agent = new Agent(provider, registry, config, () => {});
 
-  // Attach the PromptPin for automatic drift detection (DeepSeek-TUI repin semantics)
+  // Attach the PromptPin for automatic drift detection
   agent.attachPin(promptPin);
 
   // Register sub-agent tools (needs agent reference for getMessages)
@@ -104,4 +94,4 @@ async function main() {
   });
 }
 
-main();
+main()

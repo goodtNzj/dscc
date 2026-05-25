@@ -1,4 +1,6 @@
 import type { ToolDefinition } from "../provider/types.js";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { toAgentTool } from "./pi-adapter.js";
 
 export interface ToolResult {
   content: string;
@@ -20,6 +22,18 @@ export class ToolRegistry {
     const result: ToolDefinition[] = [];
     for (const def of this.definitions.values()) {
       result.push(def);
+    }
+    return result;
+  }
+
+  /** Get tools in pi AgentTool format for the pi Agent loop. */
+  getAgentTools(): AgentTool[] {
+    const result: AgentTool[] = [];
+    for (const [name, def] of this.definitions.entries()) {
+      const executor = this.executors.get(name);
+      if (executor) {
+        result.push(toAgentTool(def, executor));
+      }
     }
     return result;
   }

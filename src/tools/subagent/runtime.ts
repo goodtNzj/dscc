@@ -2,8 +2,7 @@
 // Simplified from the parent Agent.run(): capped steps, no TUI events,
 // no compression (sub-agents should be short-lived).
 
-import type Anthropic from "@anthropic-ai/sdk";
-import type { Provider, ContentBlock, ToolDefinition } from "../../provider/types.js";
+import type { Provider, ContentBlock, ToolDefinition, Message, ToolUseBlock } from "../../provider/types.js";
 import type { ToolRegistry } from "../registry.js";
 import { capToolResults } from "../../compress.js";
 import { DEFAULT_MAX_STEPS, STEP_TIMEOUT_MS } from "./types.js";
@@ -13,7 +12,7 @@ export interface SubAgentRunOptions {
   registry: ToolRegistry;
   systemPrompt: string;
   task: string;
-  parentMessages?: Anthropic.MessageParam[];
+  parentMessages?: Message[];
   maxSteps?: number;
   signal: AbortSignal;
   /** Whether to enable extended thinking for this sub-agent (default: false). */
@@ -46,9 +45,9 @@ export async function runSubAgent(opts: SubAgentRunOptions): Promise<string> {
 
   // Build initial messages.
   // If fork_context, prepend parent messages to keep prefix stable.
-  const messages: Anthropic.MessageParam[] = parentMessages
-    ? [...parentMessages, { role: "user" as const, content: task }]
-    : [{ role: "user" as const, content: task }];
+  const messages: Message[] = parentMessages
+    ? [...parentMessages, { role: "user", content: task, timestamp: Date.now() }]
+    : [{ role: "user", content: task, timestamp: Date.now() }];
 
   const tools = registry.getDefinitions();
   let lastAssistantText = "";
@@ -102,19 +101,17 @@ export async function runSubAgent(opts: SubAgentRunOptions): Promise<string> {
     }
 
     // Append assistant message
-    messages.push({ role: "assistant", content: contentBlocks as Anthropic.ContentBlockParam[] });
+    messages.push({ role: "assistant", content: contentBlocks as any, timestamp: Date.now() });
 
     // Extract text from this turn
-    const textBlocks = contentBlocks.filter(
-      (b): b is Anthropic.TextBlock => b.type === "text"
-    );
+    const textBlocks = contentBlocks.filter((b) => b.type === "text");
     if (textBlocks.length > 0) {
-      lastAssistantText = textBlocks.map((b) => b.text).join("\n");
+      lastAssistantText = textBlocks.map((b) => (b as any).text).join("\n");
     }
 
     // Check for tool calls
     const toolUseBlocks = contentBlocks.filter(
-      (b): b is Anthropic.ToolUseBlock => b.type === "tool_use"
+      (b): b is ToolUseBlock => b.type === "tool_use"
     );
 
     if (toolUseBlocks.length === 0 || stopReason !== "tool_use") {
@@ -123,7 +120,7 @@ export async function runSubAgent(opts: SubAgentRunOptions): Promise<string> {
     }
 
     // Execute tools
-    const toolResults: Anthropic.ToolResultBlockParam[] = [];
+    const toolResults: { type: "tool_result"; tool_use_id: string; content: string }[] = [];
     for (const toolUse of toolUseBlocks) {
       if (signal.aborted) {
         throw new Error("Sub-agent cancelled");
@@ -137,9 +134,9 @@ export async function runSubAgent(opts: SubAgentRunOptions): Promise<string> {
     }
 
     // Cap oversized tool results (same cache-safe pattern as parent)
-    const toolResultMsg: Anthropic.MessageParam = { role: "user", content: toolResults };
-    const [capped] = capToolResults([toolResultMsg]);
-    messages.push(capped!);
+    const toolResultMsg: Message = { role: "user", content: toolResults as any, timestamp: Date.now() };
+    const [capped] = capToolResults([toolResultMsg] as any);
+    messages.push(capped! as Message);
   }
 
   return lastAssistantText;
